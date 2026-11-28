@@ -1,12 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {defaultProfile,plannedStatus,countsSick,validDate,monday,weekNumber,dateKey,fromLocal,localDateTime,summary,elapsedDuration} from '../public/js/rules.js';
+import {defaultProfile,plannedStatus,countsSick,validDate,monday,weekNumber,dateKey,fromLocal,localDateTime,summary,elapsedDuration,netWorkMilliseconds} from '../public/js/rules.js';
 import {parseNetworks,validGrant} from '../lib/onsite.js';
 
 test('elapsed times show hours, minutes and seconds without wrapping at midnight',()=>{
   assert.equal(elapsedDuration(-1),'00:00:00');
   assert.equal(elapsedDuration(3_723_999),'01:02:03');
   assert.equal(elapsedDuration(86_400_000),'24:00:00');
+});
+test('net work time retains the time before breaks and subtracts pauses at full precision',()=>{
+  const entry={check_in:'2026-10-20T07:00:00.000Z'};
+  const pauses=[
+    {start:'2026-10-20T07:01:00.250Z',end:'2026-10-20T07:04:00.750Z'},
+    {start:'2026-10-20T07:04:20.000Z',end:'2026-10-20T07:04:50.000Z'}
+  ];
+  assert.equal(netWorkMilliseconds(entry,pauses,new Date('2026-10-20T07:04:03.250Z')),62_750);
+  const closed={...entry,check_out:'2026-10-20T07:05:00.000Z'};
+  assert.equal(netWorkMilliseconds(closed,pauses),89_500);
+  assert.equal(netWorkMilliseconds({...closed,break_minutes_override:2},pauses),180_000);
 });
 
 test('the requested employees receive their work profiles',()=>{
