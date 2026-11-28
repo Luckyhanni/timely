@@ -129,6 +129,46 @@ test('migration, admin corrections, sickness and onsite booking against PostgreS
       assert.equal((await local('/vor-ort/'+qr)).status,403);
       assert.equal((await local('/action/break-start',{_csrf:localToken})).status,403);
     });
+    await t.test('NFC tags reuse paired phones, reject replay and remote scans, and preserve actual pauses',async()=>{
+      const employee=(await pool.query("INSERT INTO employees(name,pin,schedule_profile) VALUES('NFC Testperson',$1,'casual') RETURNING id",[workerPin])).rows[0];
+      const qr=(await pool.query("SELECT value FROM app_settings WHERE key='onsite'")).rows[0].value.token;
+      const phone=browser();
+      const work='/vor-ort/'+qr+'/work',pause='/vor-ort/'+qr+'/pause';
+      const first=await phone(work);assert.equal(first.location,'/login');
+      const loginPage=await phone('/login');
+      const pairing=await phone('/login',{_csrf:csrf(loginPage),employee_id:String(employee.id),pin:workerPin,remember_device:'on'});
+      assert.equal(pairing.status,200);
+      const fields=page=>{
+        const match=page.body.toString().match(/name="grant_id" value="([^"]+)"/);assert.ok(match);
+        return {_csrf:csrf(page),grant_id:match[1]};
+      };
+      const firstFields=fields(pairing);
+      assert.equal((await phone('/action/nfc-work',firstFields)).status,302);
+      assert.equal((await phone('/action/nfc-work',firstFields)).status,403);
+      phone.dropSession();
+      let scan=await phone(work);assert.equal(scan.status,200);
+      assert.equal((await phone('/action/nfc-work',fields(scan))).status,409);
+      await pool.query("UPDATE time_entries SET check_in=NOW()-INTERVAL '2 minutes' WHERE employee_id=$1",[employee.id]);
+      phone.setIp('198.51.100.20');assert.equal((await phone(pause)).status,403);
+      phone.setIp('203.0.113.10');
+      scan=await phone(pause);assert.equal(scan.status,200);
+      assert.equal((await phone('/action/nfc-work',fields(scan))).status,403);
+      assert.equal((await phone('/action/nfc-pause',fields(scan))).status,302);
+      await pool.query("UPDATE breaks SET start=NOW()-INTERVAL '1 minute' WHERE entry_id IN (SELECT id FROM time_entries WHERE employee_id=$1)",[employee.id]);
+      scan=await phone(pause);assert.equal((await phone('/action/nfc-pause',fields(scan))).status,302);
+      await pool.query("UPDATE time_entries SET check_in=NOW()-INTERVAL '2 hours' WHERE employee_id=$1",[employee.id]);
+      await pool.query("UPDATE breaks SET start=NOW()-INTERVAL '3 minutes', \"end\"=NOW()-INTERVAL '2 minutes' WHERE entry_id IN (SELECT id FROM time_entries WHERE employee_id=$1)",[employee.id]);
+      scan=await phone(work);assert.equal((await phone('/action/nfc-work',fields(scan))).status,302);
+      const entry=(await pool.query('SELECT * FROM time_entries WHERE employee_id=$1',[employee.id])).rows[0];
+      assert.ok(entry.check_out);assert.equal(entry.pause_policy_minutes,30);assert.equal(entry.break_minutes_override,null);
+      assert.equal((await pool.query('SELECT * FROM breaks WHERE entry_id=$1',[entry.id])).rows.length,1);
+      const page=await phone('/');assert.match(page.body.toString(),/Pause prüfen: 29 Min/);
+      assert.equal((await pool.query("SELECT COUNT(*)::int AS n FROM audit_log WHERE kind='NFC-Buchung' AND employee_id=$1",[employee.id])).rows[0].n,4);
+      // Remove only this test's disposable fixture, leaving the original tests' device counts intact.
+      await pool.query('DELETE FROM remembered_devices WHERE employee_id=$1',[employee.id]);
+      await pool.query('DELETE FROM time_entries WHERE employee_id=$1',[employee.id]);
+      await pool.query('DELETE FROM employees WHERE id=$1',[employee.id]);
+    });
     await t.test('remembered personal devices require a PIN once and retain all onsite protections',async t=>{
       const employee=(await pool.query("INSERT INTO employees(name,pin,schedule_profile) VALUES('QR Testperson',$1,'casual') RETURNING id",[workerPin])).rows[0];
       const employeeId=employee.id;
