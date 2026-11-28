@@ -21,6 +21,16 @@ test('migration, admin corrections, sickness and onsite booking against PostgreS
       CREATE TABLE breaks(id SERIAL PRIMARY KEY,entry_id INTEGER NOT NULL REFERENCES time_entries(id) ON DELETE CASCADE,start TIMESTAMPTZ,"end" TIMESTAMPTZ);`);
     await pool.query('INSERT INTO employees(name,pin,is_admin) VALUES($1,$2,TRUE),($3,$4,FALSE),($5,$4,FALSE),($6,$4,FALSE),($7,$4,FALSE)', ['Test Admin',adminPin,'Sebastian',workerPin,'Babette','Theo','Jessica']);
     await pool.query("INSERT INTO time_entries(employee_id,date,check_in) VALUES(2,'2026-10-19','2026-10-19T05:00:00Z')");
+    await pool.query(`DO $$
+      BEGIN
+        IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='anon') THEN CREATE ROLE anon; END IF;
+        IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='authenticated') THEN CREATE ROLE authenticated; END IF;
+        IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='service_role') THEN CREATE ROLE service_role BYPASSRLS; END IF;
+      END $$;
+      GRANT ALL ON ALL TABLES IN SCHEMA public TO anon, authenticated, service_role;
+      GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO anon, authenticated, service_role;
+      ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO anon, authenticated, service_role;
+      ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO anon, authenticated, service_role;`);
     server=spawn(process.execPath,['server.js'],{cwd:new URL('../',import.meta.url),env:{...process.env,DATABASE_URL:connectionString,NODE_ENV:'test',PORT:'3107',HOST:'127.0.0.1',APP_URL:'http://127.0.0.1:3107',SESSION_SECRET:'test-session-secret-at-least-32-characters',TRUST_PROXY:'1'},windowsHide:true,stdio:['ignore','pipe','pipe']});
     server.stdout.on('data',chunk=>logs+=chunk);server.stderr.on('data',chunk=>logs+=chunk);
     let ready=false;
@@ -51,6 +61,23 @@ test('migration, admin corrections, sickness and onsite booking against PostgreS
       assert.equal((await pool.query('SELECT COUNT(*)::int AS n FROM time_entries')).rows[0].n,1);
       assert.deepEqual((await pool.query('SELECT schedule_profile FROM employees ORDER BY id')).rows.map(e=>e.schedule_profile),['unassigned','weekdays','tue_sat','apprentice','casual']);
       assert.equal((await admin('/admin?week=2026-10-19')).status,200);
+    });
+    await t.test('startup protects existing and newly created tables and sequences from Data API roles',async()=>{
+      const {rows:tables}=await pool.query(`
+        SELECT c.relrowsecurity,
+               has_table_privilege(r.oid, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') AS api_access
+        FROM pg_class c CROSS JOIN pg_roles r
+        WHERE c.relnamespace='public'::regnamespace AND c.relkind='r'
+          AND r.rolname IN ('anon','authenticated','service_role')`);
+      assert.equal(tables.length,9*3);
+      assert.ok(tables.every(table=>table.relrowsecurity && !table.api_access));
+      const {rows:sequences}=await pool.query(`
+        SELECT has_sequence_privilege(r.oid, c.oid, 'USAGE,SELECT,UPDATE') AS api_access
+        FROM pg_class c CROSS JOIN pg_roles r
+        WHERE c.relnamespace='public'::regnamespace AND c.relkind='S'
+          AND r.rolname IN ('anon','authenticated','service_role')`);
+      assert.equal(sequences.length,4*3);
+      assert.ok(sequences.every(sequence=>!sequence.api_access));
     });
     const correction={_csrf:token,employee_id:'2',date:'2026-10-19',id:'1',revision:'0',check_in:'2026-10-19T07:00',check_out:'2026-10-19T16:00',break_minutes:'30',reason:'Auschecken vergessen und Ende geklärt',week:'2026-10-19'};
     await t.test('admin closes forgotten checkout, validates order and rejects stale edits',async()=>{

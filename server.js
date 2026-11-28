@@ -42,7 +42,7 @@ app.use(express.static(path.join(root,'public')));
 app.engine('ejs',ejsMate); app.set('view engine','ejs'); app.set('views',path.join(root,'views'));
 const PgSession = connectPgSimple(session);
 app.use(session({secret:process.env.SESSION_SECRET || randomBytes(32).toString('hex'),resave:false,saveUninitialized:false,
-  ...(pool ? {store:new PgSession({pool,createTableIfMissing:true})} : {}),
+  ...(pool ? {store:new PgSession({pool})} : {}),
   cookie:{maxAge:12*60*60*1000,httpOnly:true,sameSite:'lax',secure:production}
 }));
 if (DEMO_MODE) app.use((req,res,next)=>req.path==='/health' ? next() : res.redirect('/demo.html'));
