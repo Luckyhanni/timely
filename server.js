@@ -17,6 +17,7 @@ import QRCode from 'qrcode';
 import { ensureSchema } from './lib/schema.js';
 import { parseNetworks, validGrant, newQrToken, normalizeIp } from './lib/onsite.js';
 import { deviceLifetime,deviceCookieName,deviceCookieOptions,deviceToken,tokenHash,newDevice,deviceLabel,findDevice,listDevices } from './lib/devices.js';
+import { nfcAction,recentBooking,pauseShortfall } from './lib/nfc.js';
 import { closurePlan } from './lib/legacy-closure.js';
 import { TZ, profiles, statusLabels, validDate, dateKey, addDays, monday, weekNumber, defaultProfile, plannedStatus, countsSick, duration, summary, fromLocal,monthRange,periodTotals } from './public/js/rules.js';
 
@@ -198,7 +199,7 @@ app.post('/login',route(async(req,res)=>{
   res.redirect(req.body.admin_login==='1'&&employee.is_admin?'/admin':'/');
 }));
 app.get('/logout',(req,res)=>req.session.destroy(()=>res.redirect('/login')));
-app.get('/vor-ort/:token',route(async(req,res)=>{
+app.get(['/vor-ort/:token','/vor-ort/:token/:nfcKind(work|pause)'],route(async(req,res)=>{
   const settings=await onsiteSettings();
   if(!settings.enabled || !sameSecret(req.params.token,settings.token)) fail('Dieser QR-Code ist nicht aktiv.',403);
   if(!parseNetworks(settings.networks).contains(req.ip)) fail('Bitte mit dem Betriebs-WLAN verbinden und den QR-Code erneut scannen.',403);
@@ -214,7 +215,11 @@ app.get('/vor-ort/:token',route(async(req,res)=>{
   const id=randomBytes(24).toString('hex'),expires=Date.now()+120000;
   await pool.query('DELETE FROM onsite_grants WHERE expires<=NOW()');
   await pool.query('INSERT INTO onsite_grants(id,qr_token,expires) VALUES($1,$2,$3)',[id,settings.token,new Date(expires)]);
-  req.session.onsite={id,token:settings.token,expires};
+  req.session.onsite={id,token:settings.token,expires,nfcKind:req.params.nfcKind || null};
+  if(req.params.nfcKind && device) {
+    req.session.csrf ||= randomBytes(24).toString('hex');
+    return res.render('nfc',{csrf:req.session.csrf,kind:req.params.nfcKind,grantId:id,name:device.name});
+  }
   req.session.flash='QR-Code erkannt. Du kannst jetzt innerhalb von 2 Minuten eine Buchung bestätigen.';
   res.redirect(device?'/':'/login');
 }));
@@ -241,15 +246,31 @@ app.get('/',auth,route(async(req,res)=>{
   const entry=rows[0] || {id:null},pauses=entry.id?(await pool.query('SELECT * FROM breaks WHERE entry_id=$1 ORDER BY id',[entry.id])).rows:[];
   const settings=await onsiteSettings();
   const {rows:open}=await pool.query('SELECT date FROM time_entries WHERE employee_id=$1 AND date<$2 AND check_in IS NOT NULL AND check_out IS NULL ORDER BY date',[user.id,date]);
-  res.render('index',{now:dayjs().tz(TZ),entry,summary:summary(entry,pauses),onBreak:pauses.some(b=>b.start&&!b.end),checkedIn:!!entry.check_in,checkedOut:!!entry.check_out,open,onsiteRequired:settings.enabled,onsiteReady:settings.enabled && parseNetworks(settings.networks).contains(req.ip) && validGrant(req.session.onsite,settings.token)});
+  const totals=summary(entry,pauses);
+  res.render('index',{now:dayjs().tz(TZ),entry,summary:totals,pauseMissing:entry.check_out?pauseShortfall(totals.workMinutes,totals.breakMinutes):0,onBreak:pauses.some(b=>b.start&&!b.end),checkedIn:!!entry.check_in,checkedOut:!!entry.check_out,open,onsiteRequired:settings.enabled,onsiteReady:settings.enabled && parseNetworks(settings.networks).contains(req.ip) && validGrant(req.session.onsite,settings.token)});
 }));
-app.post('/action/:action(checkin|checkout|break-start|break-end)',auth,route(async(req,res)=>{
+app.post('/action/:action(checkin|checkout|break-start|break-end|nfc-work|nfc-pause)',auth,route(async(req,res)=>{
   const date=dateKey(),id=req.session.user.id;
   await transaction(async db=>{
-    await lockDay(db,id,date); await requireOnsite(req,db);
+    await lockDay(db,id,date);
+    const nfc=req.params.action.startsWith('nfc-');
+    const kind=nfc?req.params.action.slice(4):null;
+    if(nfc) {
+      const settings=await onsiteSettings(db);
+      const grant=req.session.onsite;
+      if(!settings.enabled || !grant || grant.nfcKind!==kind || !sameSecret(req.body.grant_id,grant.id) || !req.session.deviceId)
+        fail('Bitte den NFC-Chip erneut scannen.',403);
+      const device=await findDevice(db,deviceToken(req,production));
+      if(!device || device.id!==req.session.deviceId || device.employee_id!==id)
+        fail('Dieses Gerät ist nicht mehr verknüpft.',403);
+    }
+    await requireOnsite(req,db);
     const entry=await entryForDay(db,id,date);
     const {rows:pauses}=await db.query('SELECT * FROM breaks WHERE entry_id=$1 ORDER BY id',[entry.id]);
-    const open=pauses.find(b=>b.start&&!b.end),action=req.params.action;
+    const open=pauses.find(b=>b.start&&!b.end);
+    if(nfc && recentBooking(entry,pauses)) fail('Eine Buchung wurde gerade erfasst. Bitte kurz warten und den Chip nur bei Bedarf erneut scannen.',409);
+    const action=nfc?nfcAction(kind,entry,pauses):req.params.action;
+    if(nfc && !action) fail(kind==='pause'?'Eine Pause ist nur während der Arbeitszeit möglich.':'Du hast heute bereits ausgecheckt.',409);
     if(action==='checkin' && !entry.check_in) {
       const old=await db.query('SELECT id FROM time_entries WHERE employee_id=$1 AND check_in IS NOT NULL AND check_out IS NULL AND id<>$2',[id,entry.id]);
       if(old.rows.length) fail('Es gibt noch einen offenen Arbeitstag. Bitte den Admin um Korrektur bitten.',409);
@@ -266,6 +287,8 @@ app.post('/action/:action(checkin|checkout|break-start|break-end)',auth,route(as
       await db.query('UPDATE breaks SET "end"=NOW() WHERE id=$1',[open.id]);
       await db.query('UPDATE time_entries SET revision=revision+1 WHERE id=$1',[entry.id]);
     } else fail('Der Status hat sich geändert. Bitte die Seite neu laden.',409);
+    if(nfc) await audit(db,req,'NFC-Buchung',id,date,null,{entry_id:entry.id,action,device_id:req.session.deviceId},'NFC-Scan im Betriebsnetz');
+    req.session.flash=({checkin:'Arbeitszeit begonnen.',checkout:'Arbeitszeit beendet.','break-start':'Pause begonnen.','break-end':'Pause beendet.'})[action];
   });
   delete req.session.onsite; res.redirect('/');
 }));
