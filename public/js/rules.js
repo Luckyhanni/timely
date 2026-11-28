@@ -84,6 +84,11 @@ export function countsSick(profile, date, status, override = null) {
   return status === 'sick' && profile !== 'casual' && plannedStatus(profile,date,override) === 'work';
 }
 export function duration(minutes) { return `${Math.floor(minutes/60)}h ${minutes%60}m`; }
+export function elapsedDuration(milliseconds) {
+  const seconds = Math.max(0, Math.floor(milliseconds / 1000));
+  return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+    .map(value => String(value).padStart(2, '0')).join(':');
+}
 export function monthRange(month) {
   if(typeof month!=='string' || !/^[1-9]\d{3}-(0[1-9]|1[0-2])$/.test(month) || !validDate(month+'-01')) throw new Error('Bitte einen gültigen Monat auswählen.');
   return {from:month+'-01',to:new Date(Date.UTC(+month.slice(0,4),+month.slice(5),0)).toISOString().slice(0,10)};

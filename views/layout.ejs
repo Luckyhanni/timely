@@ -114,15 +114,6 @@ option:hover, option:checked { background:#2c2c2c; color:#fff; }
     });
     if (backdrop) backdrop.addEventListener('click', closeNav);
 
-    // Live-Uhr + Auto-Refresh (wie bisher)
-    function updateClock(){
-      const t=new Date();
-      const time=t.toLocaleTimeString('de-DE',{timeZone:'Europe/Berlin'});
-      const date=t.toLocaleDateString('de-DE',{timeZone:'Europe/Berlin',weekday:'long',day:'2-digit',month:'long',year:'numeric'});
-      const te=document.getElementById('clock-time'), de=document.getElementById('clock-date');
-      if(te) te.textContent=time; if(de) de.textContent=date.charAt(0).toUpperCase()+date.slice(1);
-    }
-    updateClock(); setInterval(updateClock,1000);
     // Never interrupt a time correction or other form being filled out.
     setInterval(()=>{ if(document.querySelector('[data-tracker]') && !document.hidden && !document.querySelector('input:focus,textarea:focus,select:focus')) location.reload(); },30000);
   </script>

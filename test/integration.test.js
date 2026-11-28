@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { randomInt } from 'node:crypto';
 import { Pool } from 'pg';
 import ExcelJS from 'exceljs';
-import { dateKey, fromLocal, addDays } from '../public/js/rules.js';
+import { dateKey, fromLocal, addDays, elapsedDuration } from '../public/js/rules.js';
 
 const connectionString=process.env.TEST_DATABASE_URL;
 test('migration, admin corrections, sickness and onsite booking against PostgreSQL',{skip:!connectionString,timeout:60000},async t=>{
@@ -169,8 +169,21 @@ test('migration, admin corrections, sickness and onsite booking against PostgreS
         const match=page.body.toString().match(/name="grant_id" value="([^"]+)"/);assert.ok(match);
         return {_csrf:csrf(page),grant_id:match[1]};
       };
+      async function assertActivityTimer(start, status) {
+        const requestedAt=Date.now();
+        const html=(await phone('/')).body.toString();
+        const timer=html.match(/data-activity-elapsed-ms="(\d+)">([\d:]+)</);
+        assert.ok(timer,'Current activity has an elapsed timer');
+        assert.match(html,status);
+        const milliseconds=Number(timer[1]);
+        assert.ok(milliseconds>=requestedAt-start.getTime() && milliseconds<=Date.now()-start.getTime());
+        assert.equal(timer[2],elapsedDuration(milliseconds));
+      }
       const firstFields=fields(pairing);
+      assert.doesNotMatch((await phone('/')).body.toString(),/data-activity-elapsed-ms=/);
       assert.equal((await phone('/action/nfc-work',firstFields)).status,302);
+      const {rows:[started]}=await pool.query('SELECT check_in FROM time_entries WHERE employee_id=$1',[employee.id]);
+      await assertActivityTimer(started.check_in,/Du arbeitest/);
       assert.equal((await phone('/action/nfc-work',firstFields)).status,403);
       phone.dropSession();
       let scan=await phone(work);assert.equal(scan.status,200);
@@ -181,8 +194,11 @@ test('migration, admin corrections, sickness and onsite booking against PostgreS
       scan=await phone(pause);assert.equal(scan.status,200);
       assert.equal((await phone('/action/nfc-work',fields(scan))).status,403);
       assert.equal((await phone('/action/nfc-pause',fields(scan))).status,302);
-      await pool.query("UPDATE breaks SET start=NOW()-INTERVAL '1 minute' WHERE entry_id IN (SELECT id FROM time_entries WHERE employee_id=$1)",[employee.id]);
+      const {rows:[paused]}=await pool.query("UPDATE breaks SET start=NOW()-INTERVAL '1 minute' WHERE entry_id IN (SELECT id FROM time_entries WHERE employee_id=$1) RETURNING start",[employee.id]);
+      await assertActivityTimer(paused.start,/Du machst Pause/);
       scan=await phone(pause);assert.equal((await phone('/action/nfc-pause',fields(scan))).status,302);
+      const {rows:[resumed]}=await pool.query('SELECT b."end" FROM breaks b JOIN time_entries t ON t.id=b.entry_id WHERE t.employee_id=$1',[employee.id]);
+      await assertActivityTimer(resumed.end,/Du arbeitest/);
       await pool.query("UPDATE time_entries SET check_in=NOW()-INTERVAL '2 hours' WHERE employee_id=$1",[employee.id]);
       await pool.query("UPDATE breaks SET start=NOW()-INTERVAL '3 minutes', \"end\"=NOW()-INTERVAL '2 minutes' WHERE entry_id IN (SELECT id FROM time_entries WHERE employee_id=$1)",[employee.id]);
       scan=await phone(work);assert.equal((await phone('/action/nfc-work',fields(scan))).status,302);
@@ -190,6 +206,7 @@ test('migration, admin corrections, sickness and onsite booking against PostgreS
       assert.ok(entry.check_out);assert.equal(entry.pause_policy_minutes,30);assert.equal(entry.break_minutes_override,null);
       assert.equal((await pool.query('SELECT * FROM breaks WHERE entry_id=$1',[entry.id])).rows.length,1);
       const page=await phone('/');assert.match(page.body.toString(),/Pause prüfen: 29 Min/);
+      assert.doesNotMatch(page.body.toString(),/data-activity-elapsed-ms=/);
       assert.equal((await pool.query("SELECT COUNT(*)::int AS n FROM audit_log WHERE kind='NFC-Buchung' AND employee_id=$1",[employee.id])).rows[0].n,4);
       // Remove only this test's disposable fixture, leaving the original tests' device counts intact.
       await pool.query('DELETE FROM remembered_devices WHERE employee_id=$1',[employee.id]);
