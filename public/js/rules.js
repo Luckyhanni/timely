@@ -98,12 +98,28 @@ export function periodTotals(employee,entries,statuses,from,to) {
   return {minutes:days.filter(entry=>entry.check_out).reduce((sum,entry)=>sum+entry.netMinutes,0),open:days.filter(entry=>entry.check_in&&!entry.check_out).length,
     sick:statuses.filter(status=>status.employee_id===employee.id && status.date>=from && status.date<=to && countsSick(employee.schedule_profile,status.date,status.status,status.planned_override)).length};
 }
+function recordedBreakMilliseconds(pause, start, end) {
+  if (!pause.start) return 0;
+  const pauseStart = Math.max(new Date(pause.start).getTime(), start);
+  const pauseEnd = Math.min(new Date(pause.end || end).getTime(), end);
+  return Math.max(0, pauseEnd - pauseStart);
+}
+export function netWorkMilliseconds(entry, breaks = [], now = new Date()) {
+  if (!entry?.check_in) return 0;
+  const start = new Date(entry.check_in).getTime();
+  const end = new Date(entry.check_out || now).getTime();
+  const pauseMilliseconds = entry.break_minutes_override == null
+    ? breaks.reduce((sum, pause) => sum + recordedBreakMilliseconds(pause, start, end), 0)
+    : Number(entry.break_minutes_override) * 60_000;
+  // The live display clamps to zero after adding the time since the page loaded.
+  return end - start - pauseMilliseconds;
+}
 export function summary(entry, breaks = [], now = new Date()) {
   if (!entry?.check_in) return {workMinutes:0,breakMinutes:0,netMinutes:0,pausesCount:0};
   const start = new Date(entry.check_in).getTime();
   const end = new Date(entry.check_out || now).getTime();
   const workMinutes = Math.max(0,Math.floor((end-start)/60000));
-  let breakMinutes = breaks.reduce((sum,b)=>sum+(b.start ? Math.max(0, Math.floor((Math.min(new Date(b.end || end).getTime(),end)-Math.max(new Date(b.start).getTime(),start))/60000)) : 0),0);
+  let breakMinutes = breaks.reduce((sum,pause)=>sum+Math.floor(recordedBreakMilliseconds(pause,start,end)/60000),0);
   if (entry.break_minutes_override !== null && entry.break_minutes_override !== undefined) breakMinutes = Number(entry.break_minutes_override);
   return {workMinutes, breakMinutes, netMinutes:Math.max(0,workMinutes-breakMinutes), pausesCount:breaks.length};
 }

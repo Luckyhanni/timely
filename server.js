@@ -19,7 +19,7 @@ import { parseNetworks, validGrant, newQrToken, normalizeIp } from './lib/onsite
 import { deviceLifetime,deviceCookieName,deviceCookieOptions,deviceToken,tokenHash,newDevice,deviceLabel,findDevice,listDevices } from './lib/devices.js';
 import { nfcAction,recentBooking,pauseShortfall } from './lib/nfc.js';
 import { closurePlan } from './lib/legacy-closure.js';
-import { TZ, profiles, statusLabels, validDate, dateKey, addDays, monday, weekNumber, defaultProfile, plannedStatus, countsSick, duration, elapsedDuration, summary, fromLocal,monthRange,periodTotals } from './public/js/rules.js';
+import { TZ, profiles, statusLabels, validDate, dateKey, addDays, monday, weekNumber, defaultProfile, plannedStatus, countsSick, duration, elapsedDuration, netWorkMilliseconds, summary, fromLocal,monthRange,periodTotals } from './public/js/rules.js';
 
 dayjs.extend(utc); dayjs.extend(timezone);
 types.setTypeParser(1082,value=>value);
@@ -259,17 +259,10 @@ app.get('/',auth,route(async(req,res)=>{
   const totals=entryTotals(entry,pauses);
   const now=dayjs().tz(TZ),checkedIn=Boolean(entry.check_in),checkedOut=Boolean(entry.check_out);
   const openPause=checkedIn && !checkedOut && pauses.find(pause=>pause.start && !pause.end);
-  let activityElapsedMs=null;
-  if(checkedIn && !checkedOut) {
-    const checkedInAt=new Date(entry.check_in).getTime();
-    const activityStartedAt=openPause
-      ? Math.max(checkedInAt,new Date(openPause.start).getTime())
-      : pauses.reduce((startedAt,pause)=>pause.start && pause.end
-        ? Math.max(startedAt,new Date(pause.end).getTime())
-        : startedAt,checkedInAt);
-    activityElapsedMs=Math.max(0,now.valueOf()-activityStartedAt);
-  }
-  res.render('index',{now,entry,summary:totals,pauseMissing:totals.pauseMissing,onBreak:Boolean(openPause),checkedIn,checkedOut,activityElapsedMs,elapsedDuration,open,onsiteRequired:settings.enabled,onsiteReady:settings.enabled && parseNetworks(settings.networks).contains(req.ip) && validGrant(req.session.onsite,settings.token)});
+  const elapsedMs=openPause
+    ? now.valueOf()-Math.max(new Date(entry.check_in).getTime(),new Date(openPause.start).getTime())
+    : netWorkMilliseconds(entry,pauses,now.toDate());
+  res.render('index',{now,entry,summary:totals,pauseMissing:totals.pauseMissing,onBreak:Boolean(openPause),checkedIn,checkedOut,elapsedMs,elapsedDuration,open,onsiteRequired:settings.enabled,onsiteReady:settings.enabled && parseNetworks(settings.networks).contains(req.ip) && validGrant(req.session.onsite,settings.token)});
 }));
 app.post('/action/:action(checkin|checkout|break-start|break-end|nfc-work|nfc-pause)',auth,route(async(req,res)=>{
   const date=dateKey(),id=req.session.user.id;
