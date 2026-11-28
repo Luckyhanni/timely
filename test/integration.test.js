@@ -21,6 +21,16 @@ test('migration, admin corrections, sickness and onsite booking against PostgreS
       CREATE TABLE breaks(id SERIAL PRIMARY KEY,entry_id INTEGER NOT NULL REFERENCES time_entries(id) ON DELETE CASCADE,start TIMESTAMPTZ,"end" TIMESTAMPTZ);`);
     await pool.query('INSERT INTO employees(name,pin,is_admin) VALUES($1,$2,TRUE),($3,$4,FALSE),($5,$4,FALSE),($6,$4,FALSE),($7,$4,FALSE)', ['Test Admin',adminPin,'Sebastian',workerPin,'Babette','Theo','Jessica']);
     await pool.query("INSERT INTO time_entries(employee_id,date,check_in) VALUES(2,'2026-10-19','2026-10-19T05:00:00Z')");
+    await pool.query(`DO $$
+      BEGIN
+        IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='anon') THEN CREATE ROLE anon; END IF;
+        IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='authenticated') THEN CREATE ROLE authenticated; END IF;
+        IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='service_role') THEN CREATE ROLE service_role BYPASSRLS; END IF;
+      END $$;
+      GRANT ALL ON ALL TABLES IN SCHEMA public TO anon, authenticated, service_role;
+      GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO anon, authenticated, service_role;
+      ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO anon, authenticated, service_role;
+      ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO anon, authenticated, service_role;`);
     server=spawn(process.execPath,['server.js'],{cwd:new URL('../',import.meta.url),env:{...process.env,DATABASE_URL:connectionString,NODE_ENV:'test',PORT:'3107',HOST:'127.0.0.1',APP_URL:'http://127.0.0.1:3107',SESSION_SECRET:'test-session-secret-at-least-32-characters',TRUST_PROXY:'1'},windowsHide:true,stdio:['ignore','pipe','pipe']});
     server.stdout.on('data',chunk=>logs+=chunk);server.stderr.on('data',chunk=>logs+=chunk);
     let ready=false;
@@ -51,6 +61,23 @@ test('migration, admin corrections, sickness and onsite booking against PostgreS
       assert.equal((await pool.query('SELECT COUNT(*)::int AS n FROM time_entries')).rows[0].n,1);
       assert.deepEqual((await pool.query('SELECT schedule_profile FROM employees ORDER BY id')).rows.map(e=>e.schedule_profile),['unassigned','weekdays','tue_sat','apprentice','casual']);
       assert.equal((await admin('/admin?week=2026-10-19')).status,200);
+    });
+    await t.test('startup protects existing and newly created tables and sequences from Data API roles',async()=>{
+      const {rows:tables}=await pool.query(`
+        SELECT c.relrowsecurity,
+               has_table_privilege(r.oid, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') AS api_access
+        FROM pg_class c CROSS JOIN pg_roles r
+        WHERE c.relnamespace='public'::regnamespace AND c.relkind='r'
+          AND r.rolname IN ('anon','authenticated','service_role')`);
+      assert.equal(tables.length,9*3);
+      assert.ok(tables.every(table=>table.relrowsecurity && !table.api_access));
+      const {rows:sequences}=await pool.query(`
+        SELECT has_sequence_privilege(r.oid, c.oid, 'USAGE,SELECT,UPDATE') AS api_access
+        FROM pg_class c CROSS JOIN pg_roles r
+        WHERE c.relnamespace='public'::regnamespace AND c.relkind='S'
+          AND r.rolname IN ('anon','authenticated','service_role')`);
+      assert.equal(sequences.length,4*3);
+      assert.ok(sequences.every(sequence=>!sequence.api_access));
     });
     const correction={_csrf:token,employee_id:'2',date:'2026-10-19',id:'1',revision:'0',check_in:'2026-10-19T07:00',check_out:'2026-10-19T16:00',break_minutes:'30',reason:'Auschecken vergessen und Ende geklärt',week:'2026-10-19'};
     await t.test('admin closes forgotten checkout, validates order and rejects stale edits',async()=>{
@@ -128,6 +155,46 @@ test('migration, admin corrections, sickness and onsite booking against PostgreS
       assert.equal((await admin('/admin/onsite',{_csrf:token,enabled:'on',networks:'203.0.113.10',rotate:'on',reason:'Ausdruck ersetzen'})).status,302);
       assert.equal((await local('/vor-ort/'+qr)).status,403);
       assert.equal((await local('/action/break-start',{_csrf:localToken})).status,403);
+    });
+    await t.test('NFC tags reuse paired phones, reject replay and remote scans, and preserve actual pauses',async()=>{
+      const employee=(await pool.query("INSERT INTO employees(name,pin,schedule_profile) VALUES('NFC Testperson',$1,'casual') RETURNING id",[workerPin])).rows[0];
+      const qr=(await pool.query("SELECT value FROM app_settings WHERE key='onsite'")).rows[0].value.token;
+      const phone=browser();
+      const work='/vor-ort/'+qr+'/work',pause='/vor-ort/'+qr+'/pause';
+      const first=await phone(work);assert.equal(first.location,'/login');
+      const loginPage=await phone('/login');
+      const pairing=await phone('/login',{_csrf:csrf(loginPage),employee_id:String(employee.id),pin:workerPin,remember_device:'on'});
+      assert.equal(pairing.status,200);
+      const fields=page=>{
+        const match=page.body.toString().match(/name="grant_id" value="([^"]+)"/);assert.ok(match);
+        return {_csrf:csrf(page),grant_id:match[1]};
+      };
+      const firstFields=fields(pairing);
+      assert.equal((await phone('/action/nfc-work',firstFields)).status,302);
+      assert.equal((await phone('/action/nfc-work',firstFields)).status,403);
+      phone.dropSession();
+      let scan=await phone(work);assert.equal(scan.status,200);
+      assert.equal((await phone('/action/nfc-work',fields(scan))).status,409);
+      await pool.query("UPDATE time_entries SET check_in=NOW()-INTERVAL '2 minutes' WHERE employee_id=$1",[employee.id]);
+      phone.setIp('198.51.100.20');assert.equal((await phone(pause)).status,403);
+      phone.setIp('203.0.113.10');
+      scan=await phone(pause);assert.equal(scan.status,200);
+      assert.equal((await phone('/action/nfc-work',fields(scan))).status,403);
+      assert.equal((await phone('/action/nfc-pause',fields(scan))).status,302);
+      await pool.query("UPDATE breaks SET start=NOW()-INTERVAL '1 minute' WHERE entry_id IN (SELECT id FROM time_entries WHERE employee_id=$1)",[employee.id]);
+      scan=await phone(pause);assert.equal((await phone('/action/nfc-pause',fields(scan))).status,302);
+      await pool.query("UPDATE time_entries SET check_in=NOW()-INTERVAL '2 hours' WHERE employee_id=$1",[employee.id]);
+      await pool.query("UPDATE breaks SET start=NOW()-INTERVAL '3 minutes', \"end\"=NOW()-INTERVAL '2 minutes' WHERE entry_id IN (SELECT id FROM time_entries WHERE employee_id=$1)",[employee.id]);
+      scan=await phone(work);assert.equal((await phone('/action/nfc-work',fields(scan))).status,302);
+      const entry=(await pool.query('SELECT * FROM time_entries WHERE employee_id=$1',[employee.id])).rows[0];
+      assert.ok(entry.check_out);assert.equal(entry.pause_policy_minutes,30);assert.equal(entry.break_minutes_override,null);
+      assert.equal((await pool.query('SELECT * FROM breaks WHERE entry_id=$1',[entry.id])).rows.length,1);
+      const page=await phone('/');assert.match(page.body.toString(),/Pause prüfen: 29 Min/);
+      assert.equal((await pool.query("SELECT COUNT(*)::int AS n FROM audit_log WHERE kind='NFC-Buchung' AND employee_id=$1",[employee.id])).rows[0].n,4);
+      // Remove only this test's disposable fixture, leaving the original tests' device counts intact.
+      await pool.query('DELETE FROM remembered_devices WHERE employee_id=$1',[employee.id]);
+      await pool.query('DELETE FROM time_entries WHERE employee_id=$1',[employee.id]);
+      await pool.query('DELETE FROM employees WHERE id=$1',[employee.id]);
     });
     await t.test('remembered personal devices require a PIN once and retain all onsite protections',async t=>{
       const employee=(await pool.query("INSERT INTO employees(name,pin,schedule_profile) VALUES('QR Testperson',$1,'casual') RETURNING id",[workerPin])).rows[0];
