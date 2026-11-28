@@ -41,6 +41,7 @@
               <a class="day-link" href="/admin/entries/edit?employee_id=<%= row.employee.id %>&date=<%= cell.date %>" aria-label="Zeit von <%= row.employee.name %> am <%= cell.date %> bearbeiten">
                 <% if(cell.status) { %><span class="status-pill <%= cell.status.status==='sick'?'status-sick':'' %>"><%= statusLabels[cell.status.status] %><%= cell.sick?' · zählt':'' %></span><% } %>
                 <% if(cell.entries.some(e=>e.check_out)) { %><strong class="block"><%= duration(cell.closedMinutes) %></strong><% } %>
+                <% const missing=cell.entries.reduce((n,e)=>n+(e.pauseMissing||0),0); if(missing) { %><div class="text-xs text-amber-200">Pause prüfen: <%= missing %> Min.</div><% } %>
                 <% if(cell.open) { %><div class="status-open">Offen · prüfen</div><% } %>
                 <% if(!cell.status && !cell.entries.some(e=>e.check_in)) { %><span class="text-white/50"><%= ({work:'—',off:'Frei',school:'Berufsschule',flexible:'Flexibel',unassigned:'Plan fehlt',calendar_missing:'Ferien prüfen'})[cell.planned] %></span><% } %>
               </a>
@@ -116,12 +117,14 @@
     <p class="text-xs text-white/50 mt-4">Arbeitspläne werden bei bestehenden Mitarbeitern einmalig anhand des Vornamens zugeordnet. Bitte Zuordnung vor der Nutzung prüfen. Planänderungen gelten auch für die Auswertung bereits gespeicherter Krankmeldungen.</p>
   </section>
   <section class="card p-6">
-    <h2 class="font-semibold mb-4">Vor Ort per QR-Code buchen <span class="status-pill"><%= onsiteConfig.enabled?'Aktiv':'Noch nicht aktiviert' %></span></h2>
+    <h2 class="font-semibold mb-4">NFC, QR-Code &amp; Pausenregeln <span class="status-pill"><%= onsiteConfig.enabled?'Aktiv':'Noch nicht aktiviert' %></span></h2>
     <div class="grid lg:grid-cols-2 gap-6">
       <form method="post" action="/admin/onsite" class="timely-form space-y-3">
         <%- include('_csrf') %><input type="hidden" name="week" value="<%= week %>">
         <p class="text-sm text-white/60">Mitarbeiter verbinden sich mit dem Betriebs-WLAN und scannen den Ausdruck. Beim ersten Mal geben sie Name und PIN ein und verknüpfen ihr persönliches Handy. Weitere Scans öffnen direkt das zugeordnete Konto. Jede Buchung muss innerhalb von 2 Minuten bestätigt werden. Der Server prüft weiterhin den Betriebsanschluss, auch bei Pausen. Die Verwaltung erfordert weiterhin eine PIN.</p>
         <p class="text-sm">Dein aktuell erkannter Anschluss: <strong><%= ip %></strong><br><span class="text-white/50 text-xs">Nur übernehmen, wenn du gerade im Betriebs-WLAN bist.</span></p>
+        <label>Betriebliche Mindestpause pro Arbeitstag (Minuten)<input type="number" name="pause_minimum" min="0" max="120" step="1" value="<%= pauseMinimum %>" required></label>
+        <p class="text-xs text-white/60">Fehlende Pausen werden bei neuen Abschlüssen als Prüfbedarf und vorläufige Nettozeit ausgewiesen. Tatsächliche Zeiten bleiben unverändert. Gesetzliche Mindestpausen werden zusätzlich berücksichtigt.</p>
         <label>Erlaubte öffentliche IP-Adressen / Netze des Betriebs<textarea name="networks" rows="3" placeholder="Eine Adresse je Zeile"><%= onsiteConfig.networks %></textarea></label>
         <% if(!qrUrl) { %><p class="text-sm status-open">Vor der Aktivierung muss die öffentliche App-Adresse am Server als APP_URL eingerichtet werden. Bei einem vorgeschalteten Hosting-Proxy muss außerdem die Erkennung der Anschlussadresse stimmen.</p><% } %>
         <label><input type="checkbox" name="enabled" <%= onsiteConfig.enabled?'checked':'' %>>Vor-Ort-Buchung verpflichtend aktivieren</label>
@@ -136,6 +139,14 @@
           <p>1. Mit dem Betriebs-WLAN verbinden.<br>2. QR-Code mit der Handykamera scannen.<br>3. Einmalig Name und PIN eingeben, Handy verknüpfen.<br>4. Einchecken, Auschecken oder Pause bestätigen.</p>
           <p class="text-sm mt-3">Für jede Buchung erneut scannen.</p>
         </div><a href="/admin/qr" target="_blank" rel="noopener" class="inline-block btn-vintage rounded px-4 py-2 mt-3">QR-Code drucken</a><% } %>
+        <% if(qrUrl) { %>
+        <div class="mt-4 space-y-3">
+          <h3 class="font-semibold">NFC-Chips beschreiben</h3>
+          <p class="text-sm text-white/60">Je eine URL als NFC-URI speichern. Bereits verknüpfte Handys buchen automatisch im Betriebs-WLAN. Nach einem QR-Code-Wechsel müssen beide Chips neu beschrieben werden.</p>
+          <% [['Arbeitszeit','work'],['Pause','pause']].forEach(([label,kind])=>{ %>
+            <label class="block text-sm"><%= label %><input class="block w-full bg-black/20 border border-white/20 rounded p-2 mt-1 text-sm" readonly value="<%= qrUrl+'/'+kind %>" onclick="this.select()"></label>
+          <% }) %>
+        </div><% } %>
         <p class="text-xs text-white/50 mt-4">Ein Papiercode kann kopiert werden. Der Ortsnachweis erfolgt über den erlaubten Internetanschluss, nicht über den Ausdruck. Wechselt die öffentliche IP des Betriebs, muss sie aktualisiert werden. Ein VPN ins Betriebsnetz würde ebenfalls als vor Ort gelten.</p>
       </div>
     </div>
