@@ -57,6 +57,12 @@ function clearDeviceCookie(res) {
   res.clearCookie(deviceCookieName(production),options);
 }
 async function onsiteSettings(db=pool) { return (await db.query("SELECT value FROM app_settings WHERE key='onsite'")).rows[0].value; }
+function pauseMinimum(settings) { return Number.isInteger(settings.pauseMinimum) && settings.pauseMinimum>=0 && settings.pauseMinimum<=120 ? settings.pauseMinimum : 30; }
+function entryTotals(entry,pauses) {
+  const totals=summary(entry,pauses);
+  const pauseMissing=entry.check_out && entry.pause_policy_minutes!=null ? pauseShortfall(totals.workMinutes,totals.breakMinutes,entry.pause_policy_minutes):0;
+  return {...totals,pauseMissing,provisionalNetMinutes:Math.max(0,totals.netMinutes-pauseMissing)};
+}
 function baseUrl() {
   try { const url=new URL(process.env.APP_URL || 'https://blank-timely.de'); if(url.pathname!=='/' || url.search || url.hash || url.username || url.password || (url.protocol!=='https:' && !(url.protocol==='http:' && !production))) return null; return url.origin; } catch { return null; }
 }
@@ -128,7 +134,7 @@ async function loadPeriod(from,to,employeeId=null) {
     pool.query('SELECT b.* FROM breaks b JOIN time_entries t ON t.id=b.entry_id WHERE t.date BETWEEN $1 AND $2 AND ($3::int IS NULL OR t.employee_id=$3) ORDER BY b.start,b.id',[from,to,employeeId]),
     pool.query('SELECT * FROM day_statuses WHERE date BETWEEN $1 AND $2 AND ($3::int IS NULL OR employee_id=$3)',[from,to,employeeId])
   ]);
-  return {entries:entries.rows.map(e=>({...e,...summary(e,pauses.rows.filter(b=>b.entry_id===e.id))})),statuses:statuses.rows,breaks:pauses.rows};
+  return {entries:entries.rows.map(e=>({...e,...entryTotals(e,pauses.rows.filter(b=>b.entry_id===e.id))})),statuses:statuses.rows,breaks:pauses.rows};
 }
 async function entryForDay(db,employeeId,date) {
   let {rows}=await db.query('SELECT * FROM time_entries WHERE employee_id=$1 AND date=$2 ORDER BY id LIMIT 1 FOR UPDATE',[employeeId,date]);
@@ -196,6 +202,10 @@ app.post('/login',route(async(req,res)=>{
   if(pairedDevice) req.session.deviceId=pairedDevice.id;
   if(newToken) res.cookie(deviceCookieName(production),newToken,deviceCookieOptions(production));
   req.session.flash=newToken?'Dieses Handy ist jetzt mit deinem Konto verknüpft. Beim nächsten QR-Scan brauchst du keine PIN mehr.':undefined;
+  if(req.body.admin_login!=='1' && pairedDevice && grant?.nfcKind && ['work','pause'].includes(grant.nfcKind)) {
+    req.session.csrf=randomBytes(24).toString('hex');
+    return res.render('nfc',{csrf:req.session.csrf,kind:grant.nfcKind,grantId:grant.id,name:employee.name});
+  }
   res.redirect(req.body.admin_login==='1'&&employee.is_admin?'/admin':'/');
 }));
 app.get('/logout',(req,res)=>req.session.destroy(()=>res.redirect('/login')));
@@ -246,8 +256,8 @@ app.get('/',auth,route(async(req,res)=>{
   const entry=rows[0] || {id:null},pauses=entry.id?(await pool.query('SELECT * FROM breaks WHERE entry_id=$1 ORDER BY id',[entry.id])).rows:[];
   const settings=await onsiteSettings();
   const {rows:open}=await pool.query('SELECT date FROM time_entries WHERE employee_id=$1 AND date<$2 AND check_in IS NOT NULL AND check_out IS NULL ORDER BY date',[user.id,date]);
-  const totals=summary(entry,pauses);
-  res.render('index',{now:dayjs().tz(TZ),entry,summary:totals,pauseMissing:entry.check_out?pauseShortfall(totals.workMinutes,totals.breakMinutes):0,onBreak:pauses.some(b=>b.start&&!b.end),checkedIn:!!entry.check_in,checkedOut:!!entry.check_out,open,onsiteRequired:settings.enabled,onsiteReady:settings.enabled && parseNetworks(settings.networks).contains(req.ip) && validGrant(req.session.onsite,settings.token)});
+  const totals=entryTotals(entry,pauses);
+  res.render('index',{now:dayjs().tz(TZ),entry,summary:totals,pauseMissing:totals.pauseMissing,onBreak:pauses.some(b=>b.start&&!b.end),checkedIn:!!entry.check_in,checkedOut:!!entry.check_out,open,onsiteRequired:settings.enabled,onsiteReady:settings.enabled && parseNetworks(settings.networks).contains(req.ip) && validGrant(req.session.onsite,settings.token)});
 }));
 app.post('/action/:action(checkin|checkout|break-start|break-end|nfc-work|nfc-pause)',auth,route(async(req,res)=>{
   const date=dateKey(),id=req.session.user.id;
@@ -279,7 +289,7 @@ app.post('/action/:action(checkin|checkout|break-start|break-end|nfc-work|nfc-pa
       await db.query('UPDATE time_entries SET check_in=NOW(),revision=revision+1 WHERE id=$1',[entry.id]);
     } else if(action==='checkout' && entry.check_in && !entry.check_out) {
       await db.query('UPDATE breaks SET "end"=NOW() WHERE entry_id=$1 AND "end" IS NULL',[entry.id]);
-      await db.query('UPDATE time_entries SET check_out=NOW(),revision=revision+1 WHERE id=$1',[entry.id]);
+      await db.query('UPDATE time_entries SET check_out=NOW(),pause_policy_minutes=$2,revision=revision+1 WHERE id=$1',[entry.id,pauseMinimum(await onsiteSettings(db))]);
     } else if(action==='break-start' && entry.check_in && !entry.check_out && !open) {
       await db.query('INSERT INTO breaks(entry_id,start) VALUES($1,NOW())',[entry.id]);
       await db.query('UPDATE time_entries SET revision=revision+1 WHERE id=$1',[entry.id]);
@@ -359,7 +369,7 @@ app.get('/admin',auth,admin,route(async(req,res)=>{
   const url=baseUrl(),qrUrl=url?`${url}/vor-ort/${settings.token}`:null;
   const qrImage=qrUrl?await QRCode.toDataURL(qrUrl,{width:400,margin:4,errorCorrectionLevel:'M'}):null;
   const navQuery=new URLSearchParams({month,...(employeeFilter?{employee_id:String(employeeFilter)}:{})});
-  res.render('admin',{employees,rows,days,week,to,year,month,monthFrom,monthTo,employeeFilter,navQuery:String(navQuery),weekTitle:weekNumber(week),previous:addDays(week,-7),next:addDays(week,7),profiles,statusLabels,onsiteConfig:settings,ip:normalizeIp(req.ip),qrUrl,qrImage,open:open.rows.filter(e=>!employeeFilter||e.employee_id===employeeFilter),audits:audits.rows,plannedStatus,devices,currentDeviceId:req.session.deviceId || null});
+  res.render('admin',{employees,rows,days,week,to,year,month,monthFrom,monthTo,employeeFilter,navQuery:String(navQuery),weekTitle:weekNumber(week),previous:addDays(week,-7),next:addDays(week,7),profiles,statusLabels,onsiteConfig:settings,pauseMinimum:pauseMinimum(settings),ip:normalizeIp(req.ip),qrUrl,qrImage,open:open.rows.filter(e=>!employeeFilter||e.employee_id===employeeFilter),audits:audits.rows,plannedStatus,devices,currentDeviceId:req.session.deviceId || null});
 }));
 // Admin-only setup diagnostics: no cookies, credentials or arbitrary headers are exposed.
 app.get('/admin/network-info',auth,admin,(req,res)=>{
@@ -507,9 +517,11 @@ app.post('/admin/onsite',auth,admin,route(async(req,res)=>{
   if(enabled && !networks.contains(req.ip)) fail('Bitte aus dem Betriebs-WLAN aktivieren. Der aktuelle Anschluss muss in der Liste stehen.');
   await transaction(async db=>{
     const before=(await db.query("SELECT value FROM app_settings WHERE key='onsite' FOR UPDATE")).rows[0].value;
-    const after={enabled,networks:networks.networks.join('\n'),token:req.body.rotate==='on'?newQrToken():before.token};
+    const minimum=req.body.pause_minimum===undefined?pauseMinimum(before):Number(req.body.pause_minimum);
+    if(!Number.isInteger(minimum)||minimum<0||minimum>120) fail('Pausenregel: bitte 0 bis 120 Minuten eingeben.');
+    const after={...before,enabled,networks:networks.networks.join('\n'),token:req.body.rotate==='on'?newQrToken():before.token,pauseMinimum:minimum};
     await db.query("UPDATE app_settings SET value=$1 WHERE key='onsite'",[JSON.stringify(after)]);
-    await audit(db,req,'Vor-Ort-Einstellung',null,null,{enabled:before.enabled,networks:before.networks},{enabled,networks:after.networks,qr_replaced:req.body.rotate==='on'},reason(req.body.reason));
+    await audit(db,req,'Vor-Ort-Einstellung',null,null,{enabled:before.enabled,networks:before.networks},{enabled,networks:after.networks,qr_replaced:req.body.rotate==='on',pauseMinimum:minimum},reason(req.body.reason));
   });
   back(req,res,'Vor-Ort-Einstellung gespeichert. Bei neuem QR-Code bitte den Ausdruck ersetzen.');
 }));
@@ -519,8 +531,8 @@ app.get('/admin/export',auth,admin,route(async(req,res)=>{
   const [period,allEmployees]=await Promise.all([loadPeriod(from,to,employeeId),employeeList()]);
   const employees=allEmployees.filter(employee=>!employeeId || employee.id===employeeId);
   const workbook=new ExcelJS.Workbook(),ws=workbook.addWorksheet('Zeiten');
-  ws.columns=[{header:'Datum',key:'date',width:12},{header:'Mitarbeiter',key:'employee',width:24},{header:'Check-In',key:'start',width:21},{header:'Check-Out',key:'end',width:21},{header:'Pausen (Min)',key:'pause',width:15},{header:'Netto (Std)',key:'net',width:15},{header:'Status',key:'status',width:22}];
-  for(const entry of period.entries) ws.addRow({date:entry.date,employee:employees.find(e=>e.id===entry.employee_id)?.name,start:entry.check_in?dayjs(entry.check_in).tz(TZ).format('DD.MM.YYYY HH:mm'):'',end:entry.check_out?dayjs(entry.check_out).tz(TZ).format('DD.MM.YYYY HH:mm'):'',pause:entry.breakMinutes,net:entry.check_out?entry.netMinutes/60:null,status:entry.check_in&&!entry.check_out?'Offen · nicht summiert':entry.check_out?'Abgeschlossen':'Ohne Buchung'});
+  ws.columns=[{header:'Datum',key:'date',width:12},{header:'Mitarbeiter',key:'employee',width:24},{header:'Check-In',key:'start',width:21},{header:'Check-Out',key:'end',width:21},{header:'Pausen (Min)',key:'pause',width:15},{header:'Netto (Std)',key:'net',width:15},{header:'Status',key:'status',width:22},{header:'Pause zu prüfen (Min)',key:'pauseMissing',width:23},{header:'Netto vorläufig (Std)',key:'provisionalNet',width:24}];
+  for(const entry of period.entries) ws.addRow({date:entry.date,employee:employees.find(e=>e.id===entry.employee_id)?.name,start:entry.check_in?dayjs(entry.check_in).tz(TZ).format('DD.MM.YYYY HH:mm'):'',end:entry.check_out?dayjs(entry.check_out).tz(TZ).format('DD.MM.YYYY HH:mm'):'',pause:entry.breakMinutes,net:entry.check_out?entry.netMinutes/60:null,pauseMissing:entry.pauseMissing||null,provisionalNet:entry.check_out&&entry.pause_policy_minutes!=null?entry.provisionalNetMinutes/60:null,status:entry.check_in&&!entry.check_out?'Offen · nicht summiert':entry.check_out?'Abgeschlossen':'Ohne Buchung'});
   const abs=workbook.addWorksheet('Tagesstatus');
   abs.columns=[{header:'Datum',key:'date',width:12},{header:'Mitarbeiter',key:'employee',width:24},{header:'Status',key:'status',width:18},{header:'Krankheitstag gezählt',key:'sick',width:25}];
   for(const status of period.statuses) {
