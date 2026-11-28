@@ -1,7 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {defaultProfile,plannedStatus,countsSick,validDate,monday,weekNumber,dateKey,fromLocal,localDateTime,summary} from '../public/js/rules.js';
+import {defaultProfile,plannedStatus,countsSick,validDate,monday,weekNumber,dateKey,fromLocal,localDateTime,summary,elapsedDuration} from '../public/js/rules.js';
 import {parseNetworks,validGrant} from '../lib/onsite.js';
+
+test('elapsed times show hours, minutes and seconds without wrapping at midnight',()=>{
+  assert.equal(elapsedDuration(-1),'00:00:00');
+  assert.equal(elapsedDuration(3_723_999),'01:02:03');
+  assert.equal(elapsedDuration(86_400_000),'24:00:00');
+});
 
 test('the requested employees receive their work profiles',()=>{
   for(const name of ['Sebastian','Andi','David']) assert.equal(defaultProfile(name),'weekdays');

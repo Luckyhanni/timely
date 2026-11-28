@@ -4,7 +4,9 @@
   <% if(open.length) { %><p role="alert" class="rounded border border-red-300/40 p-3">Offene Buchung vom <%= open.map(e=>dayjs(e.date).format('DD.MM.YYYY')).join(', ') %>. Bitte Admin informieren.</p><% } %>
   <section class="card p-6 text-center space-y-3">
     <p class="font-semibold <%= onBreak?'text-amber-300':checkedIn&&!checkedOut?'text-green-300':'text-white/60' %>"><%= checkedOut?'Feierabend':onBreak?'Du machst Pause':checkedIn?'Du arbeitest':'Nicht eingestempelt' %></p>
-    <div class="text-5xl font-bold tabular-nums" id="clock-time"><%= now.format('HH:mm:ss') %></div>
+    <% if(activityElapsedMs!==null) { %>
+      <div class="text-5xl font-bold tabular-nums" role="timer" aria-label="Dauer des aktuellen Abschnitts in Stunden, Minuten und Sekunden" data-activity-elapsed-ms="<%= activityElapsedMs %>"><%= elapsedDuration(activityElapsedMs) %></div>
+    <% } %>
     <div class="text-sm text-white/60">Arbeitszeit heute</div><div class="text-3xl font-semibold"><%= duration(summary.netMinutes) %></div>
     <% if(onsiteRequired&&!onsiteReady&&!checkedOut) { %><p class="text-sm text-amber-200">Zum manuellen Buchen den QR-Code im Betriebs-WLAN scannen oder den NFC-Chip verwenden.</p><% } %>
     <% if(!checkedOut) { %>
@@ -21,3 +23,14 @@
   <% if(deviceLinked) { %><p class="text-center text-xs text-white/60">Dieses Handy ist mit deinem Konto verknüpft.</p><% } %>
   <div class="flex flex-wrap justify-center gap-4 text-sm text-white/70"><a class="underline" href="/history">Meine Zeiten</a><a class="underline" href="/leave">Urlaub</a><a class="underline" href="/devices">Meine Geräte</a></div>
 </div>
+<% if(activityElapsedMs!==null) { %>
+  <script type="module">
+    import { elapsedDuration } from '/js/rules.js';
+
+    const timer = document.querySelector('[data-activity-elapsed-ms]');
+    const initialElapsed = Number(timer.dataset.activityElapsedMs);
+    const loadedAt = Date.now();
+    const tick = () => { timer.textContent = elapsedDuration(initialElapsed + Date.now() - loadedAt); };
+    setInterval(tick, 1000);
+  </script>
+<% } %>
